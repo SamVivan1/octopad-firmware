@@ -14,7 +14,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SKETCH_DIR="$REPO_ROOT"
+SKETCH_DIR="$REPO_ROOT/octopad"
 BUILD_DIR="$REPO_ROOT/build"
 
 FQBN="${FQBN:-esp32:esp32:esp32c3:CDCOnBoot=cdc}"

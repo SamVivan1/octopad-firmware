@@ -18,7 +18,7 @@ def main():
                         default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     args = parser.parse_args()
     version_path = os.path.join(args.root, "VERSION")
-    header_path = os.path.join(args.root, "firmware_version.h")
+    header_path = os.path.join(args.root, "octopad", "firmware_version.h")
 
     if args.check:
         with open(version_path, encoding="utf-8") as handle:
