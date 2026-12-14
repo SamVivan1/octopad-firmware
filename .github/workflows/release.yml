@@ -1,0 +1,46 @@
+name: release
+# Tag vX.Y.Z -> build, sign with the firmware key, publish octopad-X.Y.Z.bin,
+# firmware.json and firmware.json.sig. The key lives only in the `release`
+# environment secret FIRMWARE_SIGNING_KEY; approve the environment to proceed.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest cryptography
+      - run: python -m pytest -q tests
+      - name: Version matches the tag
+        run: |
+          test "v$(cat VERSION)" = "${GITHUB_REF_NAME}"
+          grep -q "FIRMWARE_VERSION \"$(cat VERSION)\"" octopad/firmware_version.h
+      - uses: arduino/setup-arduino-cli@v2
+      - run: scripts/build_firmware.sh
+      - name: Sign
+        env:
+          FIRMWARE_SIGNING_KEY: ${{ secrets.FIRMWARE_SIGNING_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$FIRMWARE_SIGNING_KEY" > "$RUNNER_TEMP/fw.key.pem"
+          V="$(cat VERSION)"
+          python scripts/firmware_manifest.py --version "$V" --tag "$GITHUB_REF_NAME" \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}" \
+            --firmware build/octopad.ino.bin --key "$RUNNER_TEMP/fw.key.pem" --out dist
+          rm -f "$RUNNER_TEMP/fw.key.pem"
+          python scripts/firmware_manifest.py --verify dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Firmware $(cat VERSION)" \
+            --notes "Signed firmware image. Verify with scripts/firmware_manifest.py --verify."

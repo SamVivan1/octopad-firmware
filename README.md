@@ -32,7 +32,7 @@ The repository was split out of `octopad` with its history. Still to do, in
 order (see the design in
 [`octopad-rs/docs/firmware-contract.md`](https://github.com/SamVivan1/octopad-rs/blob/main/docs/firmware-contract.md)):
 
-1. signed firmware release and `firmware.json` feed from this repository;
+1. first signed release (workflow ready; needs the `FIRMWARE_SIGNING_KEY` secret in the `release` environment);
 2. both apps read that feed and drop their own copies of the sources and the
    protocol document;
 3. test vectors in `vectors/`, replayed by both apps in CI;
