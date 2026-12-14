@@ -731,22 +731,28 @@ void handleButtonEvent(uint8_t buttonIndex, ButtonEvent event) {
     toggleMode();
   }
 
-  // 2. Button 1 hold is the built-in host switch until the user remaps it.
+  // 2. Button 1 controls the pad and is not programmable: single toggles the
+  //    layer, double shows the host (LED blinks once for host 1, twice for
+  //    host 2), hold switches host. Nothing in the action table applies to it.
   bool switched = false;
   if (buttonIndex == MODE_BUTTON && event == HOLD) {
-    uint8_t modeSlot = (currentMode == DESKTOP_MODE) ? 0 : 1;
-    if (activeActions[currentHost][modeSlot][buttonIndex][2].type == SA_NONE) {
-      switchHost(HOST_SWITCH_NEXT);
-      switched = true;
-    }
+    switchHost(HOST_SWITCH_NEXT);
+    switched = true;
+  }
+  if (buttonIndex == MODE_BUTTON && event == DOUBLE_CLICK) {
+    blinkLED(currentHost + 1);
+    return;
   }
 
   // 3. With the app connected, forward the event to it. Otherwise replay the
-  //    action table stored in NVS over BLE HID (standalone mode).
+  //    action table stored in NVS over BLE HID (standalone mode). B1 single is
+  //    still forwarded so the app keeps its layer in step, but never replayed.
   if (!switched) {
     if (!appPresent()) {
-      runLocalAction(currentMode == DESKTOP_MODE ? 0 : 1, buttonIndex,
-                     (uint8_t)(event - 1));
+      if (buttonIndex != MODE_BUTTON) {
+        runLocalAction(currentMode == DESKTOP_MODE ? 0 : 1, buttonIndex,
+                       (uint8_t)(event - 1));
+      }
     } else {
       String modeText = (currentMode == DESKTOP_MODE) ? "DESKTOP" : "HA";
       String eventText = (event == SINGLE_CLICK) ? "SINGLE" : (event == DOUBLE_CLICK) ? "DOUBLE" : "HOLD";
@@ -756,7 +762,8 @@ void handleButtonEvent(uint8_t buttonIndex, ButtonEvent event) {
       // itself (a locked Windows session ignores the app's synthetic input).
       // Only text and shortcuts, only while a host has the HID link up; the
       // event carries "(PAD)" so the app knows the press is already done.
-      bool padTypes = capPadType && hidHostReady && (type == SA_TEXT || type == SA_SHORTCUT);
+      bool padTypes = capPadType && hidHostReady && buttonIndex != MODE_BUTTON &&
+                      (type == SA_TEXT || type == SA_SHORTCUT);
       String line = String("[") + modeText + "] Button " + String(buttonIndex + 1) +
                     " -> " + eventText +
                     (padTypes ? " (PAD)" : " (LED Feedback Processed)");

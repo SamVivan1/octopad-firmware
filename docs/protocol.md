@@ -233,3 +233,16 @@ event line is sent first, then the pad types:
 
 Typed text is stored in the pad's flash as hex and is **not encrypted**
 (`ACT2`, 64 bytes per slot). Anyone with the pad can dump it.
+
+## Button 1 is the pad's own control (firmware 2.10.1)
+
+B1 is not programmable. The action table is ignored for it:
+
+| Trigger | Does |
+|---------|------|
+| single | toggles the Desktop / Home Assistant layer (still reported to the app so it follows) |
+| double | LED blinks once for host 1, twice for host 2; nothing is reported |
+| hold | switches to the next host |
+
+Apps must not run or store actions for B1 and should describe these three
+behaviours instead.
