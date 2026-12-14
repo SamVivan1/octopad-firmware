@@ -99,7 +99,7 @@ def main() -> int:
     parser.add_argument("--public-key-header", default=DEFAULT_HEADER)
     for name in ("version", "tag", "base-url", "firmware", "key", "out", "min-app"):
         parser.add_argument("--" + name)
-    parser.add_argument("--key-id", default="fw-2026")
+    parser.add_argument("--key-id", default="fw-2027")
     args = parser.parse_args()
 
     if args.verify:
