@@ -723,6 +723,9 @@ const char* linkName() {
 }
 
 void handleButtonEvent(uint8_t buttonIndex, ButtonEvent event) {
+  if (!appPresent()) {
+    capPadType = false;
+  }
   // 1. Mode button (Button 1): a single click toggles the layer.
   if (buttonIndex == MODE_BUTTON && event == SINGLE_CLICK) {
     toggleMode();
@@ -816,6 +819,12 @@ uint16_t activeActionCount() {
 }
 
 void processCommand(const String& l) {
+  // A grant belongs to one app session. Every app identifies the pad first
+  // (WHO), and an absent app cannot hold one, so a stale grant never reaches an
+  // app that did not ask for it.
+  if (l.startsWith("WHO") || !appPresent()) {
+    capPadType = false;
+  }
   if (l.startsWith("WHO")) {
     respond(helloLine());
     return;
@@ -840,7 +849,8 @@ void processCommand(const String& l) {
                   ",actions=" + activeActionCount() +
                   ",debounce=" + debounceMs + ",click=" + clickTimeoutMs +
                   ",hold=" + holdTimeoutMs + ",version=" + FIRMWARE_VERSION +
-                  ",caps=padtype";
+                  ",caps=padtype" +
+                  ",capson=" + (capPadType ? "padtype" : "");
     respond(info);
     return;
   }

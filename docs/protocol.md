@@ -203,8 +203,9 @@ wait for it, but must not resend on a slow reply.
 
 ## Capabilities
 
-`INFO` ends with `caps=<name>[,<name>…]` listing what the firmware can do (firmware
-2.10+; absent on older firmware). An app switches a capability on with `CAPS:`.
+`INFO` ends with `caps=<names>` (what the firmware can do) and `capson=<names>`
+(what is switched on now), firmware 2.10+; both absent on older firmware. A grant
+ends when the app disconnects, when any app sends `WHO`, or at reboot. An app switches a capability on with `CAPS:`.
 Nothing is on by default, so an app that does not know about capabilities behaves
 exactly as before.
 
