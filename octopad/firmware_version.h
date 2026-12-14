@@ -1,1 +1,1 @@
-#define FIRMWARE_VERSION "2.9.3"
+#define FIRMWARE_VERSION "2.10.0"

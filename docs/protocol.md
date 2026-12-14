@@ -100,6 +100,7 @@ that wants presses must send `PING` at least every 8 s.
 | `ACTCLR` | nothing | clear the whole staging table |
 | `ACTCLR:<host>` | nothing / `ACTCLR:ERR` | clear one host's staging |
 | `ACTSAVE` | `ACTSAVED` | commit staging to NVS |
+| `CAPS:<name>[,<name>…]` | `CAPS:OK:<granted>` | switch on capabilities for this connection (firmware 2.10+). Unknown names are ignored; `CAPS:` alone clears. The grant ends when the app disconnects or the pad reboots |
 | `PING` | **no reply** | refreshes the pad's 8 s app-presence timer |
 | `FORGET` | `FORGET:OK` | drop BLE bonds (pairing again needed) |
 | `SAVE` | `SAVED` | persist current settings |
@@ -122,6 +123,7 @@ Notes:
 | `[DESKTOP] Button <n> -> SINGLE` | press on the Desktop layer, 1-based button |
 | `[HA] Button <n> -> DOUBLE` | press on the Home Assistant layer |
 | `… -> HOLD` | long press |
+| `… -> <trigger> (PAD)` | the pad already typed this press (capability `padtype`); the app must not run it again |
 | `HELLO:OCTOPAD:<name>:v<version>` | identification; also sent on boot/connect |
 | `INFO:…` | state snapshot |
 | `HOST:OK:<n>` | host switch confirmed |
@@ -198,3 +200,35 @@ wait for it, but must not resend on a slow reply.
 - Treat a missing reply as an error and retry in a tight loop; the pad answers on
   both links and may be busy with a sync.
 - Forget that `PING` never replies. Keep-alive is fire-and-forget.
+
+## Capabilities
+
+`INFO` ends with `caps=<name>[,<name>…]` listing what the firmware can do (firmware
+2.10+; absent on older firmware). An app switches a capability on with `CAPS:`.
+Nothing is on by default, so an app that does not know about capabilities behaves
+exactly as before.
+
+### `padtype`
+
+Problem: a locked Windows session ignores the app's synthetic keystrokes, so a
+"type my password" key does nothing. The pad has a BLE HID keyboard and its own
+action table.
+
+With `padtype` granted, while a host has the HID link up (`hid=1`), a press whose
+stored action is `text` (type 1) or `shortcut` (type 2) is typed by the pad. The
+event line is sent first, then the pad types:
+
+```
+[DESKTOP] Button 1 -> HOLD (PAD)
+```
+
+- The app runs **no** action for a press that carries `(PAD)`.
+- Any other press (other action types, `hid=0`, no grant) is sent unmarked and the
+  app executes it as before.
+- The marker goes out on every link that carries the app, like any event, so the
+  app's duplicate window still applies.
+- The action table must be synced (`ACTCLR` / `ACT2` / `ACTSAVE`). A key that is
+  not in the table is an unmarked press.
+
+Typed text is stored in the pad's flash as hex and is **not encrypted**
+(`ACT2`, 64 bytes per slot). Anyone with the pad can dump it.

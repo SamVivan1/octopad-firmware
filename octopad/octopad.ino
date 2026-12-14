@@ -143,6 +143,9 @@ NimBLECharacteristic* pHidConsumer = nullptr;
 volatile bool appViaBle = false;      // the app subscribed to the TX characteristic
 volatile uint16_t appBleHandle = 0xFFFF;
 volatile bool hidHostReady = false;   // a host subscribed to the HID reports
+// Capabilities the app switched on with CAPS: for this connection. Cleared when
+// the app goes away, so an app that never asks gets the classic behaviour.
+volatile bool capPadType = false;     // pad types text/shortcut actions itself
 unsigned long lastAppPing = 0;
 
 // Two copies: the app fills staging and only ACTSAVE commits it, so an
@@ -207,6 +210,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     appViaBle = false;
     appBleHandle = 0xFFFF;
     hidHostReady = false;
+    capPadType = false;
     NimBLEDevice::startAdvertising();
   }
   void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
@@ -496,6 +500,7 @@ void applyDeviceName() {
   appViaBle = false;
   appBleHandle = 0xFFFF;
   hidHostReady = false;
+  capPadType = false;
   setupBLE();
 }
 
@@ -742,9 +747,20 @@ void handleButtonEvent(uint8_t buttonIndex, ButtonEvent event) {
     } else {
       String modeText = (currentMode == DESKTOP_MODE) ? "DESKTOP" : "HA";
       String eventText = (event == SINGLE_CLICK) ? "SINGLE" : (event == DOUBLE_CLICK) ? "DOUBLE" : "HOLD";
+      uint8_t modeSlot = (currentMode == DESKTOP_MODE) ? 0 : 1;
+      uint8_t type = activeActions[currentHost][modeSlot][buttonIndex][event - 1].type;
+      // capability "padtype": the app asked the pad to type keyboard actions
+      // itself (a locked Windows session ignores the app's synthetic input).
+      // Only text and shortcuts, only while a host has the HID link up; the
+      // event carries "(PAD)" so the app knows the press is already done.
+      bool padTypes = capPadType && hidHostReady && (type == SA_TEXT || type == SA_SHORTCUT);
       String line = String("[") + modeText + "] Button " + String(buttonIndex + 1) +
-                    " -> " + eventText + " (LED Feedback Processed)";
+                    " -> " + eventText +
+                    (padTypes ? " (PAD)" : " (LED Feedback Processed)");
       forwardButtonEvent(line);
+      if (padTypes) {
+        runLocalAction(modeSlot, buttonIndex, (uint8_t)(event - 1));
+      }
     }
   }
 
@@ -772,6 +788,7 @@ void handleButtonEvent(uint8_t buttonIndex, ButtonEvent event) {
 //   ACTSAVE             -> ACTSAVED (commit staging to NVS)
 //   FORGET              -> FORGET:OK (drop every bond and host slot, re-pair)
 //   PING                -> keeps the app marked present (no reply)
+//   CAPS:<a>[,<b>...]   -> CAPS:OK:<granted> (switch on capabilities; "padtype")
 //   SAVE                -> SAVED
 //   RESET               -> RESET:OK (timings + mode + link restored, name kept)
 //   INFO                -> INFO:name=...,mode=...,host=...,hosts=2,proto=2,...
@@ -808,7 +825,7 @@ void processCommand(const String& l) {
     return;
   }
   if (l.startsWith("HELP")) {
-    respond("HELP:WHO,NAME,TIMING,MODE,LINK,HOST,ACT,ACT2,ACTCLR,ACTSAVE,FORGET,PING,SAVE,RESET,INFO,RESTART,VERSION");
+    respond("HELP:WHO,NAME,TIMING,MODE,LINK,HOST,ACT,ACT2,ACTCLR,ACTSAVE,FORGET,PING,CAPS,SAVE,RESET,INFO,RESTART,VERSION");
     return;
   }
   if (l.startsWith("INFO")) {
@@ -822,7 +839,8 @@ void processCommand(const String& l) {
                   ",hid=" + (hidHostReady ? "1" : "0") +
                   ",actions=" + activeActionCount() +
                   ",debounce=" + debounceMs + ",click=" + clickTimeoutMs +
-                  ",hold=" + holdTimeoutMs + ",version=" + FIRMWARE_VERSION;
+                  ",hold=" + holdTimeoutMs + ",version=" + FIRMWARE_VERSION +
+                  ",caps=padtype";
     respond(info);
     return;
   }
@@ -1023,6 +1041,16 @@ void processCommand(const String& l) {
   }
   if (l.startsWith("PING")) {
     lastAppPing = millis();
+    return;
+  }
+  if (l.startsWith("CAPS:")) {
+    // Ask for capabilities by name; the reply lists the ones granted. Unknown
+    // names are ignored, so a newer app can ask for more than this firmware has.
+    String wanted = "," + l.substring(5) + ",";
+    wanted.replace(" ", "");
+    wanted.toLowerCase();
+    capPadType = wanted.indexOf(",padtype,") >= 0;
+    respond(String("CAPS:OK:") + (capPadType ? "padtype" : ""));
     return;
   }
   if (l.startsWith("SAVE")) {

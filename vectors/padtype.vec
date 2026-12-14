@@ -1,0 +1,30 @@
+# Capability handshake and the (PAD) marker. Lines: "> " host to pad,
+# "< " pad to host, "# " comment. See docs/protocol.md.
+
+# Without CAPS the classic behaviour holds: the app executes every press.
+> INFO
+< INFO:...,version=2.10.0,caps=padtype
+> ACT2:0,0,0,2,1,0,0,70617373
+> ACTSAVE
+< ACTSAVED
+# hold of button 1 with a stored text action, app attached, no CAPS:
+< [DESKTOP] Button 1 -> HOLD (LED Feedback Processed)
+
+# The app opts in.
+> CAPS:padtype
+< CAPS:OK:padtype
+# the same press now: the pad types "pass" itself and says so.
+< [DESKTOP] Button 1 -> HOLD (PAD)
+
+# Unknown names are ignored; asking for none clears the grant.
+> CAPS:padtype,future
+< CAPS:OK:padtype
+> CAPS:
+< CAPS:OK:
+
+# Without a HID link (hid=0) the pad cannot type: the press is unmarked and the
+# app executes it, even with the grant.
+> CAPS:padtype
+< CAPS:OK:padtype
+# (HID host unsubscribed)
+< [DESKTOP] Button 1 -> HOLD (LED Feedback Processed)
