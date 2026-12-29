@@ -25,4 +25,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: octopad-firmware-bin
-          path: build/octopad.ino.bin
+          path: |
+            build/octopad.ino.bin
+            build/octopad.ino.factory.bin

@@ -35,7 +35,8 @@ jobs:
           V="$(cat VERSION)"
           python scripts/firmware_manifest.py --version "$V" --tag "$GITHUB_REF_NAME" \
             --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}" \
-            --firmware build/octopad.ino.bin --key "$RUNNER_TEMP/fw.key.pem" --out dist
+            --firmware build/octopad.ino.bin --merged build/octopad.ino.factory.bin \
+            --key "$RUNNER_TEMP/fw.key.pem" --out dist
           rm -f "$RUNNER_TEMP/fw.key.pem"
           python scripts/firmware_manifest.py --verify dist
       - name: Publish

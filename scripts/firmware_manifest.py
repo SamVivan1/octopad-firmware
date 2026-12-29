@@ -44,6 +44,24 @@ def _public_key(header_path):
     return serialization.load_der_public_key(der)
 
 
+def trim_merged_image(merged: bytes, app: bytes) -> bytes:
+    """Validate and trim trailing 0xFF padding from an ESP32-C3 merged image."""
+    min_len = 0x10000 + len(app)
+    if len(merged) < min_len:
+        raise SystemExit(
+            f"merged image is too small ({len(merged)} bytes; expected at least {min_len})"
+        )
+    if merged[0] != 0xE9:
+        raise SystemExit("merged image does not start with an ESP32 bootloader header (0xE9)")
+    if merged[0x10000:min_len] != app:
+        raise SystemExit("merged image payload at 0x10000 does not match the firmware image")
+    end = len(merged)
+    while end > min_len and merged[end - 1] == 0xFF:
+        end -= 1
+    aligned = min(len(merged), ((end + 4095) // 4096) * 4096)
+    return merged[:aligned]
+
+
 def build(args) -> None:
     if not SEMVER.match(args.version):
         raise SystemExit(f"not a version: {args.version}")
@@ -72,10 +90,23 @@ def build(args) -> None:
             "signature": base64.b64encode(signature).decode(),
         },
     }
+    merged_out = None
+    if args.merged:
+        merged_name = f"octopad-{args.version}-merged.bin"
+        merged_bytes = trim_merged_image(_read(args.merged), image)
+        document["factory"] = {
+            "url": f"{args.base_url}/{merged_name}",
+            "sha256": hashlib.sha256(merged_bytes).hexdigest(),
+            "size": len(merged_bytes),
+            "address": 0,
+        }
+        merged_out = (merged_name, merged_bytes)
     body = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode()
     os.makedirs(args.out, exist_ok=True)
-    for file, data in ((name, image), ("firmware.json", body),
-                       ("firmware.json.sig", _sign(args.key, body))):
+    outputs = [(name, image), ("firmware.json", body), ("firmware.json.sig", _sign(args.key, body))]
+    if merged_out is not None:
+        outputs.append(merged_out)
+    for file, data in outputs:
         with open(os.path.join(args.out, file), "wb") as handle:
             handle.write(data)
 
@@ -85,19 +116,25 @@ def verify(folder, header_path) -> None:
     body = _read(os.path.join(folder, "firmware.json"))
     public.verify(_read(os.path.join(folder, "firmware.json.sig")), body,
                   ec.ECDSA(hashes.SHA256()))
-    firmware = json.loads(body)["firmware"]
+    document = json.loads(body)
+    firmware = document["firmware"]
     image = _read(os.path.join(folder, os.path.basename(firmware["url"])))
     if len(image) != firmware["size"] or hashlib.sha256(image).hexdigest() != firmware["sha256"]:
         raise SystemExit("the image does not match the manifest")
     public.verify(base64.b64decode(firmware["signature"]),
                   firmware["version"].encode() + b"\n" + image, ec.ECDSA(hashes.SHA256()))
+    factory = document.get("factory")
+    if factory is not None:
+        merged = _read(os.path.join(folder, os.path.basename(factory["url"])))
+        if len(merged) != factory["size"] or hashlib.sha256(merged).hexdigest() != factory["sha256"]:
+            raise SystemExit("the factory merged image does not match the manifest")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify", metavar="DIR")
     parser.add_argument("--public-key-header", default=DEFAULT_HEADER)
-    for name in ("version", "tag", "base-url", "firmware", "key", "out", "min-app"):
+    for name in ("version", "tag", "base-url", "firmware", "key", "out", "min-app", "merged"):
         parser.add_argument("--" + name)
     parser.add_argument("--key-id", default="fw-2027")
     args = parser.parse_args()

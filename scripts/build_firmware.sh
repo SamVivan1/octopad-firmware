@@ -54,6 +54,26 @@ if [ -f "$BIN" ]; then
   echo "==> Firmware built: $BIN"
 fi
 
+MERGED="$BUILD_DIR/octopad.ino.merged.bin"
+FACTORY="$BUILD_DIR/octopad.ino.factory.bin"
+if [ -f "$MERGED" ] && [ -f "$BIN" ]; then
+  python3 - "$MERGED" "$BIN" "$FACTORY" <<'PY'
+import pathlib, sys
+merged = pathlib.Path(sys.argv[1]).read_bytes()
+app = pathlib.Path(sys.argv[2]).read_bytes()
+min_len = 0x10000 + len(app)
+if len(merged) < min_len or merged[0] != 0xE9 or merged[0x10000:min_len] != app:
+    raise SystemExit("merged image validation failed")
+end = len(merged)
+while end > min_len and merged[end - 1] == 0xFF:
+    end -= 1
+aligned = min(len(merged), ((end + 4095) // 4096) * 4096)
+out = merged[:aligned]
+pathlib.Path(sys.argv[3]).write_bytes(out)
+print(f"==> Factory merged image built: {sys.argv[3]} ({len(out)} bytes)")
+PY
+fi
+
 if [ "$UPLOAD" -eq 1 ]; then
   echo "==> Uploading firmware"
   if [ -n "$PORT" ]; then
