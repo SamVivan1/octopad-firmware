@@ -47,11 +47,11 @@ that has not answered `WHO` with an `OCTOPAD` hello.
 
 | Role | UUID | Properties |
 |------|------|------------|
-| Service | `6f63746f-7061-4430-8001-000000000001` | advertised |
-| `TX` (pad → host) | `6f63746f-7061-4430-8001-000000000002` | notify + read |
-| `RX` (host → pad) | `6f63746f-7061-4430-8001-000000000003` | write, write-without-response accepted |
-| OTA control | `6f63746f-7061-4430-8001-000000000004` | M5 |
-| OTA data | `6f63746f-7061-4430-8001-000000000005` | M5 |
+| Service | `6f63746f-7061-4430-8001-000000000001` | advertised during pairing or whitelisted reconnect |
+| `TX` (pad → host) | `6f63746f-7061-4430-8001-000000000002` | notify + read + `READ_ENC` (bonded & encrypted peer required) |
+| `RX` (host → pad) | `6f63746f-7061-4430-8001-000000000003` | write, write-without-response + `WRITE_ENC` (bonded & encrypted peer required) |
+| OTA control | `6f63746f-7061-4430-8001-000000000004` | M5 (encrypted + bonded) |
+| OTA data | `6f63746f-7061-4430-8001-000000000005` | M5 (encrypted + bonded) |
 
 The names are the trap: firmware `TX` is the pad's **output**, firmware `RX` is
 the host's output. The legacy Nordic UART fallback is the opposite pair —
@@ -88,7 +88,7 @@ that wants presses must send `PING` at least every 8 s.
 |------|-------|-------|
 | `WHO` | `HELLO:OCTOPAD:<name>:v<version>` | the identification probe |
 | `VERSION` | `VERSION:OCTOPAD:<version>` | firmware version without the name |
-| `INFO` | `INFO:name=…,mode=DESKTOP\|HA,link=…,host=1…2,hosts=2,proto=2,app=0\|1,hid=0\|1,actions=<n>,debounce=<ms>,click=<ms>,hold=<ms>,version=…` | full state, one line |
+| `INFO` | `INFO:name=…,mode=DESKTOP\|HA,link=…,host=1…2,hosts=2,proto=2,app=0\|1,hid=0\|1,actions=<n>,debounce=<ms>,click=<ms>,hold=<ms>,version=…,caps=…,capson=…,pair=0\|1` | full state, one line (`pair=` added in 2.11.0) |
 | `HELP` | `HELP:WHO,NAME,…` | supported command list |
 | `NAME:<text>` | `NAME:OK:<text>` / `NAME:ERR:length` | 1–24 characters, persisted in NVS |
 | `TIMING:<d>,<c>,<h>` | `TIMING:OK:<d>,<c>,<h>` / `TIMING:ERR` | d 0–200, c 50–2000, h 100–3000 ms, persisted |
@@ -102,7 +102,9 @@ that wants presses must send `PING` at least every 8 s.
 | `ACTSAVE` | `ACTSAVED` | commit staging to NVS |
 | `CAPS:<name>[,<name>…]` | `CAPS:OK:<granted>` | switch on capabilities for this connection (firmware 2.10+). Unknown names are ignored; `CAPS:` alone clears. The grant ends when the app disconnects or the pad reboots |
 | `PING` | **no reply** | refreshes the pad's 8 s app-presence timer |
-| `FORGET` | `FORGET:OK` | drop BLE bonds (pairing again needed) |
+| `PAIR` | `PAIR:ON:<n>` | replaces only the active slot's bond and opens a 60 s general-discoverable pairing window (firmware 2.11.0+) |
+| `PAIR:CANCEL` | `PAIR:CANCELLED` / `PAIR:OFF` | exits pairing mode early (firmware 2.11.0+) |
+| `FORGET` | `FORGET:OK` | drops all BLE bonds and both host slots; radio stays silent until pairing mode is triggered (firmware 2.11.0+) |
 | `SAVE` | `SAVED` | persist current settings |
 | `RESET` | `RESET:OK` | factory timings, link and mode (bonds are kept) |
 | `RESTART` | `REBOOTING` | reboots; the link drops |
@@ -127,7 +129,8 @@ Notes:
 | `HELLO:OCTOPAD:<name>:v<version>` | identification; also sent on boot/connect |
 | `INFO:…` | state snapshot |
 | `HOST:OK:<n>` | host switch confirmed |
-| `ACT:ERR`, `HOST:ERR`, `TIMING:ERR`, `MODE:ERR`, `LINK:ERR`, `ERR:UNKNOWN` | refusals |
+| `PAIR:ON:<n>`, `PAIR:OK:<n>`, `PAIR:CANCELLED`, `PAIR:TIMEOUT`, `PAIR:OFF` | pairing mode state updates (firmware 2.11.0+) |
+| `ACT:ERR`, `HOST:ERR`, `PAIR:ERR`, `TIMING:ERR`, `MODE:ERR`, `LINK:ERR`, `ERR:UNKNOWN` | refusals |
 
 The event text tail (`(LED Feedback Processed)`) is decoration; parse the prefix
 and ignore the rest. Trailing `\x00` bytes from a GATT read must be stripped
@@ -234,15 +237,27 @@ event line is sent first, then the pad types:
 Typed text is stored in the pad's flash as hex and is **not encrypted**
 (`ACT2`, 64 bytes per slot). Anyone with the pad can dump it.
 
-## Button 1 is the pad's own control (firmware 2.10.1)
+## Button 1 is the pad's own control (firmware 2.10.1+)
 
 B1 is not programmable. The action table is ignored for it:
 
 | Trigger | Does |
 |---------|------|
-| single | toggles the Desktop / Home Assistant layer (still reported to the app so it follows) |
+| single | toggles the Desktop / Home Assistant layer (or cancels pairing mode while pairing is open, firmware 2.11.0+) |
 | double | LED blinks once for host 1, twice for host 2; nothing is reported |
 | hold | switches to the next host |
+
+### Pairing mode & bond reset chords (firmware 2.11.0+)
+
+The pad never broadcasts pairing advertisements by default. Empty host slots keep the BLE radio silent, bonded slots advertise non-discoverably with both scan-request and connection whitelisting for the active slot's peer only, and advertising stops completely while connected.
+
+| Chord | Does |
+|-------|------|
+| `B1 + B2` held for 3 s | clears only the active slot's bond and opens a 60 s pairing window (`PAIR:ON:<n>`); LED pulses every 200 ms |
+| `B1` single click (while pairing) | cancels pairing mode (`PAIR:CANCELLED`) |
+| `B1 + B8` held for 5 s | forgets all BLE bonds and both host slots (`FORGET:OK`), blinks 4 times, and keeps radio silent |
+
+Custom GATT `TX` and `RX` require a bonded and encrypted link (`READ_ENC` / `WRITE_ENC`). Outside pairing mode, unencrypted connections are disconnected after 5 s and any peer not matching the active host slot has its bond deleted and is disconnected.
 
 Apps must not run or store actions for B1 and should describe these three
 behaviours instead.

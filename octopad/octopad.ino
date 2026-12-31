@@ -37,11 +37,19 @@
 
 const uint8_t buttonPins[] = {20, 9, 2, 1, 21, 10, 3, 0};
 const uint8_t BUTTON_COUNT = sizeof(buttonPins) / sizeof(buttonPins[0]);
-const uint8_t MODE_BUTTON = 0;  // Button 1 toggles the layer
-const uint8_t LED_PIN = 4;      // On-board LED (active-high)
+const uint8_t MODE_BUTTON = 0;          // Button 1 toggles the layer / host
+const uint8_t PAIR_CHORD_BUTTON = 1;    // B1 + B2 held 3s enters pairing mode
+const uint8_t FORGET_CHORD_BUTTON = 7;  // B1 + B8 held 5s forgets all bonds
+const uint8_t LED_PIN = 4;              // On-board LED (active-high)
+
+#define PAIRING_HOLD_MS 3000
+#define FORGET_HOLD_MS 5000
+#define PAIRING_WINDOW_MS 60000
+#define AUTH_TIMEOUT_MS 5000
 
 enum MacroMode { DESKTOP_MODE, HOME_ASSISTANT_MODE };
 enum ButtonEvent { NONE, SINGLE_CLICK, DOUBLE_CLICK, HOLD };
+enum ChordState { CHORD_NONE, CHORD_PAIR, CHORD_FORGET };
 // Which transport carries button events. AUTO = both (the app arbitrates),
 // USB/BLE = only that transport (the app still gets replies on both).
 enum LinkPolicy { LINK_AUTO, LINK_USB, LINK_BLE };
@@ -79,18 +87,28 @@ struct Button {
 };
 
 Button buttons[BUTTON_COUNT];
+ChordState activeChord = CHORD_NONE;
+unsigned long chordStartMs = 0;
+bool chordTriggered = false;
+bool suppressRelease[BUTTON_COUNT] = {false};
 
 // Identity line sent over serial and Bluetooth so the application can confirm
 // the device is an OctoPad and learn the user-configured name:
 //   HELLO:OCTOPAD:<device-name>:v<firmware-version>
 String helloLine();
+void respond(const String& s);
 void bleSend(const String& s);
 void applyDeviceName();
 void processCommand(const String& l);
 void blinkLED(uint8_t count);
 void switchHost(uint8_t target);
-void advertiseForCurrentHost();
+void updateBleAdvertising();
+void enterPairingMode(bool replaceSlot);
+void exitPairingMode(const char* notice);
+void forgetAllBonds();
+bool isAuthorizedPeer(NimBLEConnInfo& connInfo);
 bool hostSlotSet(uint8_t slot);
+NimBLEAddress hostAddress(uint8_t slot);
 int hostIndexOf(const NimBLEAddress& addr);
 void rememberBond(uint8_t slot, const NimBLEAddress& addr);
 void saveSettings();
@@ -143,6 +161,11 @@ NimBLECharacteristic* pHidConsumer = nullptr;
 volatile bool appViaBle = false;      // the app subscribed to the TX characteristic
 volatile uint16_t appBleHandle = 0xFFFF;
 volatile bool hidHostReady = false;   // a host subscribed to the HID reports
+volatile bool pairingMode = false;    // open for 60s via B1+B2 hold or PAIR
+volatile unsigned long pairingStartedAt = 0;
+volatile bool bleLinkAuthed = false;  // connected peer is bonded + encrypted for currentHost
+volatile uint16_t pendingAuthHandle = 0xFFFF;
+volatile unsigned long pendingAuthSince = 0;
 // Capabilities the app switched on with CAPS: for this connection. Cleared when
 // the app goes away, so an app that never asks gets the classic behaviour.
 volatile bool capPadType = false;     // pad types text/shortcut actions itself
@@ -180,6 +203,9 @@ void runLocalAction(uint8_t mode, uint8_t button, uint8_t trigger);
 
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* server, NimBLEConnInfo& connInfo) override {
+    // Never advertise while a peer is connected.
+    NimBLEDevice::stopAdvertising();
+
     NimBLEAddress idAddr = connInfo.getIdAddress();
     NimBLEAddress peer = idAddr.isNull() ? connInfo.getAddress() : idAddr;
     int matched = hostIndexOf(peer);
@@ -187,52 +213,84 @@ class ServerCallbacks : public NimBLEServerCallbacks {
       matched = hostIndexOf(connInfo.getAddress());
     }
 
-    // While an empty slot is open for pairing, keep the other known host from
-    // grabbing the connection that belongs to the new machine.
-    if (!hostSlotSet(currentHost) && matched >= 0 && matched != currentHost) {
+    if (pairingMode) {
+      // Keep the other known host from grabbing the active slot's pairing window.
+      if (matched >= 0 && matched != currentHost) {
+        server->disconnect(connInfo);
+        return;
+      }
+      bleLinkAuthed = false;
+      pendingAuthHandle = 0xFFFF;
+      return;
+    }
+
+    // Outside pairing mode, empty slots accept no connections and only the
+    // active slot's bonded host may attach.
+    if (!hostSlotSet(currentHost) || (matched >= 0 && matched != currentHost)) {
       server->disconnect(connInfo);
       return;
     }
-    if (matched >= 0 && matched != currentHost) {
-      currentHost = (uint8_t)matched;
-      saveSettings();
-      advertiseForCurrentHost();
-    }
 
-    // Greet the application with the identity line (best effort: a client that
-    // has not subscribed yet will instead read the TX value on connect).
-    bleSend(helloLine());
-    // Keep advertising while connected: the OS may hold the HID link while the
-    // desktop app still needs to find and attach to the custom service.
-    NimBLEDevice::startAdvertising();
+    // Wait for encryption + bonding verification before sending HELLO or events.
+    bleLinkAuthed = false;
+    pendingAuthHandle = connInfo.getConnHandle();
+    pendingAuthSince = millis();
   }
   void onDisconnect(NimBLEServer* server, NimBLEConnInfo& connInfo, int reason) override {
     appViaBle = false;
     appBleHandle = 0xFFFF;
     hidHostReady = false;
     capPadType = false;
-    NimBLEDevice::startAdvertising();
+    bleLinkAuthed = false;
+    pendingAuthHandle = 0xFFFF;
+    updateBleAdvertising();
   }
   void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
-    // A new machine paired while its slot was open: remember which keymap it
-    // owns, then lock advertising to that bond.
-    if (!connInfo.isBonded() || hostSlotSet(currentHost)) {
+    if (!connInfo.isEncrypted() || !connInfo.isBonded()) {
+      if (pServer != nullptr) {
+        pServer->disconnect(connInfo);
+      }
       return;
     }
     NimBLEAddress idAddr = connInfo.getIdAddress();
     if (idAddr.isNull()) {
       idAddr = connInfo.getAddress();
     }
-    if (hostIndexOf(idAddr) >= 0) {
-      // A known host reconnected into another slot's pairing window: reject it
-      // instead of handing it the new slot.
+    if (pairingMode) {
+      if (hostIndexOf(idAddr) >= 0) {
+        // A known host already owns the other slot: reject it.
+        if (pServer != nullptr) {
+          pServer->disconnect(connInfo);
+        }
+        return;
+      }
+      rememberBond(currentHost, idAddr);
+      pairingMode = false;
+      pairingStartedAt = 0;
+      pendingAuthHandle = 0xFFFF;
+      bleLinkAuthed = true;
+      digitalWrite(LED_PIN, (currentMode == DESKTOP_MODE) ? HIGH : LOW);
+      respond(String("PAIR:OK:") + String(currentHost + 1));
+      bleSend(helloLine());
+      blinkLED(2);
+      return;
+    }
+
+    // Outside pairing mode, reject any peer that does not match the active slot
+    // (defends against unauthorized repeat pairing).
+    if (!hostSlotSet(currentHost) ||
+        !(hostAddress(currentHost) == idAddr ||
+          hostAddress(currentHost) == connInfo.getAddress())) {
+      NimBLEDevice::deleteBond(idAddr);
       if (pServer != nullptr) {
         pServer->disconnect(connInfo);
       }
       return;
     }
-    rememberBond(currentHost, idAddr);
-    advertiseForCurrentHost();
+
+    pendingAuthHandle = 0xFFFF;
+    bleLinkAuthed = true;
+    bleSend(helloLine());
   }
 };
 
@@ -242,6 +300,9 @@ class AppLinkCallbacks : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic* characteristic, NimBLEConnInfo& connInfo,
                    uint16_t subValue) override {
     if (subValue != 0) {
+      if (!isAuthorizedPeer(connInfo)) {
+        return;
+      }
       appViaBle = true;
       appBleHandle = connInfo.getConnHandle();
     } else if (appBleHandle == connInfo.getConnHandle()) {
@@ -254,6 +315,9 @@ class AppLinkCallbacks : public NimBLECharacteristicCallbacks {
 class HidReportCallbacks : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic* characteristic, NimBLEConnInfo& connInfo,
                    uint16_t subValue) override {
+    if (subValue != 0 && !isAuthorizedPeer(connInfo)) {
+      return;
+    }
     hidHostReady = subValue != 0;
   }
 };
@@ -261,6 +325,9 @@ class HidReportCallbacks : public NimBLECharacteristicCallbacks {
 // Commands can also be sent over Bluetooth by writing to the RX characteristic.
 class CommandCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo& connInfo) override {
+    if (!isAuthorizedPeer(connInfo)) {
+      return;
+    }
     String value = String(characteristic->getValue().c_str());
     value.trim();
     if (value.length() > 0) {
@@ -398,25 +465,114 @@ void disconnectAllClients() {
   if (pServer == nullptr) {
     return;
   }
-  uint8_t count = pServer->getConnectedCount();
-  for (uint8_t i = 0; i < count; i++) {
-    pServer->disconnect(pServer->getPeerInfo(i));
+  for (uint16_t handle : pServer->getPeerDevices()) {
+    pServer->disconnect(handle);
   }
 }
 
-// Only the bond that owns the active slot may connect. An empty slot advertises
-// unfiltered so a new machine can pair.
-void advertiseForCurrentHost() {
+bool isAuthorizedPeer(NimBLEConnInfo& connInfo) {
+  if (!connInfo.isBonded() || !connInfo.isEncrypted() || !hostSlotSet(currentHost)) {
+    return false;
+  }
+  NimBLEAddress idAddr = connInfo.getIdAddress();
+  if (idAddr.isNull()) {
+    idAddr = connInfo.getAddress();
+  }
+  NimBLEAddress expected = hostAddress(currentHost);
+  return expected == idAddr || expected == connInfo.getAddress();
+}
+
+// 3-state BLE advertising machine:
+// 1. Pairing mode: general discoverable, unfiltered (until bond or 60s timeout).
+// 2. Connected (outside pairing): radio silent (never advertise while connected).
+// 3. Bonded active slot, idle: non-discoverable, scan+connect whitelisted.
+// 4. Empty active slot, idle: radio silent (requires B1+B2 hold or PAIR).
+void updateBleAdvertising() {
   NimBLEDevice::stopAdvertising();
   resetWhitelist();
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  if (adv == nullptr) {
+    return;
+  }
+  if (pairingMode) {
+    if (pServer != nullptr && pServer->getConnectedCount() > 0) {
+      return;
+    }
+    adv->setDiscoverableMode(BLE_GAP_DISC_MODE_GEN);
+    adv->setScanFilter(false, false);
+    adv->refreshAdvertisingData();
+    adv->start(0);
+    return;
+  }
+  if (pServer != nullptr && pServer->getConnectedCount() > 0) {
+    return;
+  }
   if (hostSlotSet(currentHost)) {
     NimBLEDevice::whiteListAdd(hostAddress(currentHost));
-    adv->setScanFilter(false, true);
-  } else {
-    adv->setScanFilter(false, false);
+    adv->setDiscoverableMode(BLE_GAP_DISC_MODE_NON);
+    adv->setScanFilter(true, true);
+    adv->refreshAdvertisingData();
+    adv->start(0);
   }
-  NimBLEDevice::startAdvertising();
+}
+
+void enterPairingMode(bool replaceSlot) {
+  appViaBle = false;
+  appBleHandle = 0xFFFF;
+  hidHostReady = false;
+  capPadType = false;
+  bleLinkAuthed = false;
+  pendingAuthHandle = 0xFFFF;
+  disconnectAllClients();
+  if (replaceSlot && hostSlotSet(currentHost)) {
+    NimBLEDevice::deleteBond(hostAddress(currentHost));
+    memset(hostAddr[currentHost], 0, sizeof(hostAddr[currentHost]));
+    hostAddr[currentHost][6] = 0xFF;
+    saveSettings();
+  }
+  pairingMode = true;
+  pairingStartedAt = millis();
+  updateBleAdvertising();
+  respond(String("PAIR:ON:") + String(currentHost + 1));
+}
+
+void exitPairingMode(const char* notice) {
+  if (!pairingMode) {
+    return;
+  }
+  pairingMode = false;
+  pairingStartedAt = 0;
+  if (!bleLinkAuthed) {
+    disconnectAllClients();
+  }
+  digitalWrite(LED_PIN, (currentMode == DESKTOP_MODE) ? HIGH : LOW);
+  updateBleAdvertising();
+  if (notice != nullptr) {
+    respond(notice);
+  }
+}
+
+void forgetAllBonds() {
+  pairingMode = false;
+  pairingStartedAt = 0;
+  appViaBle = false;
+  appBleHandle = 0xFFFF;
+  hidHostReady = false;
+  capPadType = false;
+  bleLinkAuthed = false;
+  pendingAuthHandle = 0xFFFF;
+  disconnectAllClients();
+  NimBLEDevice::deleteAllBonds();
+  for (uint8_t i = 0; i < HOST_SLOT_COUNT; i++) {
+    memset(hostAddr[i], 0, sizeof(hostAddr[i]));
+    hostAddr[i][6] = 0xFF;
+  }
+  currentHost = 0;
+  saveSettings();
+  digitalWrite(LED_PIN, (currentMode == DESKTOP_MODE) ? HIGH : LOW);
+  updateBleAdvertising();
+  respond("FORGET:OK");
+  blinkLED(4);
 }
 
 void switchHost(uint8_t target) {
@@ -427,8 +583,14 @@ void switchHost(uint8_t target) {
     respond("HOST:ERR");
     return;
   }
+  if (pairingMode) {
+    pairingMode = false;
+    pairingStartedAt = 0;
+    digitalWrite(LED_PIN, (currentMode == DESKTOP_MODE) ? HIGH : LOW);
+  }
   if (target == currentHost) {
     respond(String("HOST:OK:") + String(currentHost + 1));
+    updateBleAdvertising();
     return;
   }
   currentHost = target;
@@ -436,7 +598,7 @@ void switchHost(uint8_t target) {
   respond(String("HOST:OK:") + String(currentHost + 1));
   // Drop the host we just left so its clicks cannot land on the inactive OS.
   disconnectAllClients();
-  advertiseForCurrentHost();
+  updateBleAdvertising();
 }
 
 void setupBLE() {
@@ -446,18 +608,21 @@ void setupBLE() {
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
   pServer = NimBLEDevice::createServer();
   pServer->setCallbacks(new ServerCallbacks());
+  pServer->advertiseOnDisconnect(false);
 
   NimBLEService* svc = pServer->createService(SERVICE_UUID);
-  pTx = svc->createCharacteristic(TX_CHAR_UUID,
-                                  NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ);
+  pTx = svc->createCharacteristic(
+      TX_CHAR_UUID,
+      NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC);
   pTx->setCallbacks(new AppLinkCallbacks());
   NimBLECharacteristic* pRx = svc->createCharacteristic(
-      RX_CHAR_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+      RX_CHAR_UUID,
+      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC);
   pRx->setCallbacks(new CommandCallbacks());
   svc->start();
 
   // Expose the identity line as the TX characteristic's initial value so the
-  // application can read it straight after connecting.
+  // application can read it straight after connecting (requires encryption).
   String hello = helloLine();
   pTx->setValue((const uint8_t*)hello.c_str(), hello.length());
 
@@ -481,7 +646,7 @@ void setupBLE() {
   adv->setAppearance(HID_KEYBOARD);
   adv->enableScanResponse(true);
   adv->setName(deviceName.c_str());  // phones hide unnamed devices
-  advertiseForCurrentHost();
+  updateBleAdvertising();
 }
 
 // Re-initialise BLE so a newly-set device name is advertised immediately.
@@ -501,12 +666,14 @@ void applyDeviceName() {
   appBleHandle = 0xFFFF;
   hidHostReady = false;
   capPadType = false;
+  bleLinkAuthed = false;
+  pendingAuthHandle = 0xFFFF;
   setupBLE();
 }
 
-// Send the same event line to the application over Bluetooth (if a client is connected).
+// Send the same event line to the application over Bluetooth (if bonded + encrypted).
 void bleSend(const String& s) {
-  if (pTx != nullptr && pServer != nullptr &&
+  if (bleLinkAuthed && pTx != nullptr && pServer != nullptr &&
       pServer->getConnectedCount() > 0) {
     pTx->setValue((const uint8_t*)s.c_str(), s.length());
     pTx->notify();
@@ -536,6 +703,10 @@ void blinkLED(uint8_t count) {
 void updateLED() {
   if (ota::active()) {
     digitalWrite(LED_PIN, (millis() / 100) % 2);
+    return;
+  }
+  if (pairingMode) {
+    digitalWrite(LED_PIN, (millis() / 200) % 2);
     return;
   }
   if (ledTogglesRemaining == 0) {
@@ -726,6 +897,11 @@ void handleButtonEvent(uint8_t buttonIndex, ButtonEvent event) {
   if (!appPresent()) {
     capPadType = false;
   }
+  // While pairing mode is open, a single click on B1 cancels it cleanly.
+  if (pairingMode && buttonIndex == MODE_BUTTON && event == SINGLE_CLICK) {
+    exitPairingMode("PAIR:CANCELLED");
+    return;
+  }
   // 1. Mode button (Button 1): a single click toggles the layer.
   if (buttonIndex == MODE_BUTTON && event == SINGLE_CLICK) {
     toggleMode();
@@ -796,7 +972,9 @@ void handleButtonEvent(uint8_t buttonIndex, ButtonEvent event) {
 //   ACT2:<host>,<m>,<b>,<t>,<type>,<mods>,<key>,<hex>  (staged, no reply)
 //   ACTCLR[:<host>]     -> clear the staged action table of one/all hosts
 //   ACTSAVE             -> ACTSAVED (commit staging to NVS)
-//   FORGET              -> FORGET:OK (drop every bond and host slot, re-pair)
+//   PAIR                -> PAIR:ON:<n> (open 60s pairing window for active slot)
+//   PAIR:CANCEL         -> PAIR:CANCELLED | PAIR:OFF
+//   FORGET              -> FORGET:OK (drop every bond and host slot, stay silent)
 //   PING                -> keeps the app marked present (no reply)
 //   CAPS:<a>[,<b>...]   -> CAPS:OK:<granted> (switch on capabilities; "padtype")
 //   SAVE                -> SAVED
@@ -841,7 +1019,7 @@ void processCommand(const String& l) {
     return;
   }
   if (l.startsWith("HELP")) {
-    respond("HELP:WHO,NAME,TIMING,MODE,LINK,HOST,ACT,ACT2,ACTCLR,ACTSAVE,FORGET,PING,CAPS,SAVE,RESET,INFO,RESTART,VERSION");
+    respond("HELP:WHO,NAME,TIMING,MODE,LINK,HOST,ACT,ACT2,ACTCLR,ACTSAVE,PAIR,FORGET,PING,CAPS,SAVE,RESET,INFO,RESTART,VERSION");
     return;
   }
   if (l.startsWith("INFO")) {
@@ -857,7 +1035,8 @@ void processCommand(const String& l) {
                   ",debounce=" + debounceMs + ",click=" + clickTimeoutMs +
                   ",hold=" + holdTimeoutMs + ",version=" + FIRMWARE_VERSION +
                   ",caps=padtype" +
-                  ",capson=" + (capPadType ? "padtype" : "");
+                  ",capson=" + (capPadType ? "padtype" : "") +
+                  ",pair=" + (pairingMode ? "1" : "0");
     respond(info);
     return;
   }
@@ -1085,17 +1264,27 @@ void processCommand(const String& l) {
     respond("RESET:OK");
     return;
   }
-  if (l.startsWith("FORGET")) {
-    disconnectAllClients();
-    NimBLEDevice::deleteAllBonds();
-    for (uint8_t i = 0; i < HOST_SLOT_COUNT; i++) {
-      memset(hostAddr[i], 0, sizeof(hostAddr[i]));
-      hostAddr[i][6] = 0xFF;
+  if (l == "PAIR") {
+    enterPairingMode(true);
+    return;
+  }
+  if (l.startsWith("PAIR:")) {
+    String target = l.substring(5);
+    target.trim();
+    target.toUpperCase();
+    if (target == "CANCEL") {
+      if (pairingMode) {
+        exitPairingMode("PAIR:CANCELLED");
+      } else {
+        respond("PAIR:OFF");
+      }
+      return;
     }
-    currentHost = 0;
-    saveSettings();
-    respond("FORGET:OK");
-    advertiseForCurrentHost();
+    respond("PAIR:ERR");
+    return;
+  }
+  if (l.startsWith("FORGET")) {
+    forgetAllBonds();
     return;
   }
   if (l.startsWith("RESTART")) {
@@ -1173,10 +1362,25 @@ void loop() {
   updateLED();
   unsigned long now = millis();
 
+  // Pairing window timeout.
+  if (pairingMode && (long)(now - pairingStartedAt) >= (long)PAIRING_WINDOW_MS) {
+    exitPairingMode("PAIR:TIMEOUT");
+  }
+
+  // Disconnect any non-pairing BLE peer that fails to encrypt in time.
+  if (!pairingMode && pendingAuthHandle != 0xFFFF &&
+      (long)(now - pendingAuthSince) >= (long)AUTH_TIMEOUT_MS) {
+    uint16_t handle = pendingAuthHandle;
+    pendingAuthHandle = 0xFFFF;
+    if (pServer != nullptr) {
+      pServer->disconnect(handle);
+    }
+  }
+
+  // Pass 1: debounce and update press/release state for all buttons.
   for (uint8_t i = 0; i < BUTTON_COUNT; i++) {
     bool rawReading = digitalRead(buttons[i].pin);
 
-    // Debounce filter
     if (rawReading != buttons[i].lastRawState) {
       buttons[i].lastDebounceTime = now;
       buttons[i].lastRawState = rawReading;
@@ -1191,7 +1395,10 @@ void loop() {
           buttons[i].lastPressTime = now;
         } else {
           buttons[i].isPressed = false;
-          if (!buttons[i].holdReported) {
+          if (suppressRelease[i]) {
+            suppressRelease[i] = false;
+            buttons[i].holdReported = false;
+          } else if (!buttons[i].holdReported) {
             buttons[i].clickCount++;
             buttons[i].lastReleaseTime = now;
           } else {
@@ -1200,8 +1407,41 @@ void loop() {
         }
       }
     }
+  }
 
-    // HOLD evaluation
+  // Chord evaluation: B1 + B2 (3s) -> pairing mode, B1 + B8 (5s) -> forget all bonds.
+  bool pairHeld = buttons[MODE_BUTTON].isPressed &&
+                  buttons[PAIR_CHORD_BUTTON].isPressed &&
+                  !buttons[FORGET_CHORD_BUTTON].isPressed;
+  bool forgetHeld = buttons[MODE_BUTTON].isPressed &&
+                    buttons[FORGET_CHORD_BUTTON].isPressed &&
+                    !buttons[PAIR_CHORD_BUTTON].isPressed;
+  ChordState wantedChord = pairHeld ? CHORD_PAIR : (forgetHeld ? CHORD_FORGET : CHORD_NONE);
+  if (wantedChord != activeChord) {
+    activeChord = wantedChord;
+    chordTriggered = false;
+    if (activeChord != CHORD_NONE) {
+      chordStartMs = now;
+      uint8_t other = (activeChord == CHORD_PAIR) ? PAIR_CHORD_BUTTON : FORGET_CHORD_BUTTON;
+      buttons[MODE_BUTTON].holdReported = true;
+      buttons[MODE_BUTTON].clickCount = 0;
+      suppressRelease[MODE_BUTTON] = true;
+      buttons[other].holdReported = true;
+      buttons[other].clickCount = 0;
+      suppressRelease[other] = true;
+    }
+  } else if (activeChord == CHORD_PAIR && !chordTriggered &&
+             (now - chordStartMs >= PAIRING_HOLD_MS)) {
+    chordTriggered = true;
+    enterPairingMode(true);
+  } else if (activeChord == CHORD_FORGET && !chordTriggered &&
+             (now - chordStartMs >= FORGET_HOLD_MS)) {
+    chordTriggered = true;
+    forgetAllBonds();
+  }
+
+  // Pass 2: normal HOLD / SINGLE / DOUBLE evaluation.
+  for (uint8_t i = 0; i < BUTTON_COUNT; i++) {
     if (buttons[i].isPressed && !buttons[i].holdReported) {
       if (now - buttons[i].lastPressTime >= holdTimeoutMs) {
         buttons[i].holdReported = true;
@@ -1210,13 +1450,11 @@ void loop() {
       }
     }
 
-    // Single / double click evaluation
     if (!buttons[i].isPressed) {
       if (buttons[i].clickCount == 1 && (now - buttons[i].lastReleaseTime >= clickTimeoutMs)) {
         handleButtonEvent(i, SINGLE_CLICK);
         buttons[i].clickCount = 0;
-      }
-      else if (buttons[i].clickCount >= 2) {
+      } else if (buttons[i].clickCount >= 2) {
         handleButtonEvent(i, DOUBLE_CLICK);
         buttons[i].clickCount = 0;
       }
